@@ -1,0 +1,6 @@
+.DS_Store
+/.build/
+/明度.app/
+*.dSYM/
+xcuserdata/
+/dist/
