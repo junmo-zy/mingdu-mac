@@ -2,7 +2,8 @@ import AppKit
 import Combine
 
 final class Brightness: ObservableObject {
-    @Published private(set) var monitors = Monitor.connected()
+    @Published private(set) var monitors: [Monitor] = []
+    private let connected: () -> [Monitor]
     @Published var search = ""
     @Published var showingSettings = false
     @Published private(set) var sortMode: AppSort
@@ -13,6 +14,9 @@ final class Brightness: ObservableObject {
     private var order: AppOrder
     @Published private(set) var apps: [ApplicationRow] = []
     @Published private(set) var levels: [String: Int]
+    @Published private(set) var privateApps: Set<String>
+    @Published private(set) var privateDisplays: Set<String>
+    var hasPrivacy: Bool { !privateDisplays.isEmpty || !privateApps.isEmpty }
     @Published var paused = false { didSet { apply() } }
     private let shading = Shading()
     private var owners: [pid_t: String] = [:]
@@ -20,16 +24,23 @@ final class Brightness: ObservableObject {
     private let key = "relativeBrightness"
     var statusChanged: (() -> Void)?
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, connected: @escaping () -> [Monitor] = Monitor.connected) {
         self.defaults = defaults
+        self.connected = connected
         sortMode = AppSort(rawValue: defaults.string(forKey: "appSort") ?? "") ?? .current
         reversedDisplays = defaults.bool(forKey: "reversedDisplays")
         order = AppOrder(defaults.stringArray(forKey: "manualAppOrder") ?? [])
         levels = (defaults.dictionary(forKey: key) as? [String: Int] ?? [:]).filter { (10..<100).contains($0.value) }
+        privateApps = Set(defaults.stringArray(forKey: "privateApps") ?? [])
+        privateDisplays = Set(defaults.stringArray(forKey: "privateDisplays") ?? [])
+        shading.revealDisplay = { [weak self] id in
+            guard let self, self.privateDisplays.remove(id) != nil else { return }
+            self.savePrivacy()
+        }
         refresh()
     }
     func refresh() {
-        monitors = Monitor.connected()
+        monitors = connected()
         let workspace = NSWorkspace.shared
         let front = workspace.frontmostApplication?.processIdentifier
         let windowOwners = Shading.visibleWindowOwners()
@@ -92,9 +103,45 @@ final class Brightness: ObservableObject {
         defaults.set(levels, forKey: key)
         if paused { paused = false } else { apply() }
     }
+
+    func togglePrivacy(for id: String) {
+        privateApps.formSymmetricDifference([id])
+        savePrivacy()
+    }
+
+    func toggleDisplayPrivacy(for id: String) {
+        privateDisplays.formSymmetricDifference([id])
+        savePrivacy()
+    }
+
+    func clearPrivacy() {
+        guard hasPrivacy else { return }
+        privateApps.removeAll()
+        privateDisplays.removeAll()
+        savePrivacy()
+    }
+
+    private func savePrivacy() {
+        defaults.set(privateApps.sorted(), forKey: "privateApps")
+        defaults.set(privateDisplays.sorted(), forKey: "privateDisplays")
+        apply()
+    }
+
+    func effect(for id: String) -> WindowEffect? {
+        if privateApps.contains(id) { return .privacy }
+        guard !paused, let level = levels[id] else { return nil }
+        return .dim(opacity: 1 - CGFloat(level) / 100)
+    }
+
+    func refreshPrivacyWindows(for pid: pid_t) {
+        guard !privateApps.isEmpty else { return }
+        // An accessory app may activate before we have learned its new PID.
+        if owners[pid] == nil { refresh() } else { shading.refresh() }
+    }
+
     private func apply() {
-        let processLevels: [pid_t: Int] = paused ? [:] : owners.compactMapValues { levels[$0] }
-        shading.update(monitors, displayLevels: paused ? [:] : levels, processes: processLevels)
+        shading.update(monitors, displayLevels: paused ? [:] : levels, privateDisplays: privateDisplays,
+                       processes: owners.compactMapValues(effect(for:)))
         statusChanged?()
     }
     var overlayCount: Int { shading.panelCount }

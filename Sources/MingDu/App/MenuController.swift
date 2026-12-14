@@ -6,6 +6,7 @@ final class MenuController: NSObject, NSApplicationDelegate {
     private var status: NSStatusItem!
     private var state: Brightness!
     private var pending: DispatchWorkItem?
+    private var showingPause: Bool?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         state = Brightness()
@@ -18,6 +19,8 @@ final class MenuController: NSObject, NSApplicationDelegate {
         popup.behavior = .transient
         popup.animates = false
         let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(applicationActivated(_:)),
+                           name: NSWorkspace.didActivateApplicationNotification, object: nil)
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
                      NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
                      NSWorkspace.activeSpaceDidChangeNotification] {
@@ -30,7 +33,14 @@ final class MenuController: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func applicationActivated(_ notification: Notification) {
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        state.refreshPrivacyWindows(for: app.processIdentifier)
+    }
+
     @objc private func refreshSoon() {
+        if state.hasPrivacy { state.refresh() }
         pending?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.state.refresh() }
         pending = work
@@ -38,11 +48,18 @@ final class MenuController: NSObject, NSApplicationDelegate {
     }
 
     private func updateIcon() {
-        let symbol = state.paused ? "pause.circle" : "sun.max.fill"
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "明度")
-        image?.isTemplate = true
-        status.button?.image = image
-        status.button?.toolTip = state.paused ? "明度已暂停 · 右键继续" : "明度 · 点按调节，右键暂时恢复"
+        if showingPause != state.paused {
+            showingPause = state.paused
+            let symbol = state.paused ? "pause.circle" : "sun.max.fill"
+            let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "明度")
+            image?.isTemplate = true
+            status.button?.image = image
+        }
+        var title = "明度"
+        if state.hasPrivacy {
+            title += " · 隐私屏已开启（显示器 \(state.privateDisplays.count)，应用 \(state.privateApps.count)）"
+        }
+        status.button?.toolTip = title + (state.paused ? " · 右键继续调光" : " · 右键暂停调光")
     }
 
     @objc private func clicked() {

@@ -12,7 +12,8 @@ private struct Readout: View {
             Text("\(value)%")
                 .font(.system(size: large ? 16 : 12, weight: large ? .semibold : .medium, design: .rounded).monospacedDigit())
                 .foregroundStyle(large || value < 100 ? Color.primary : .secondary)
-                .frame(minWidth: 38, minHeight: 21, alignment: .trailing).contentShape(Rectangle())
+                .lineLimit(1).minimumScaleFactor(0.85)
+                .frame(width: large ? 47 : 38, height: 21, alignment: .trailing).contentShape(Rectangle())
         }
         .buttonStyle(.plain).help("点按恢复至 100%")
         .accessibilityLabel("恢复" + name + "亮度")
@@ -32,16 +33,41 @@ private struct LevelSlider: View {
     }
 }
 
+private struct PrivacyEye: View {
+    let name: String
+    let active: Bool
+    let hint: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "eye").font(.system(size: 13, weight: .medium))
+                .foregroundStyle(active ? Color(nsColor: .systemBlue) : Color.secondary)
+                .frame(width: 28, height: 22).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(name + "隐私屏")
+        .accessibilityValue(active ? "已开启" : "已关闭")
+        .help(active ? "解除" + name + "的遮挡" : hint)
+    }
+}
+
 private struct DisplayControl: View {
     @ObservedObject var state: Brightness
     let screen: Monitor
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Image(systemName: "display").font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.secondary).accessibilityHidden(true)
+            HStack(spacing: 3) {
+                if state.monitors.count <= 2 {
+                    Image(systemName: "display").font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.secondary).accessibilityHidden(true)
+                }
                 Text(screen.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                 Spacer(minLength: 0)
+                PrivacyEye(name: screen.name, active: state.privateDisplays.contains(screen.id),
+                           hint: "遮住整块显示器") {
+                    state.toggleDisplayPrivacy(for: screen.id)
+                }
                 Readout(state: state, id: screen.id, name: screen.name, large: true)
             }
             HStack(spacing: 5) {
@@ -80,7 +106,7 @@ struct ControlPanel: View {
                 }
                 .padding(.horizontal, 11).frame(height: 27)
                 .background(state.paused ? Color.mistBlue.opacity(0.20) : Color.primary.opacity(0.055), in: Capsule())
-            }.buttonStyle(.plain).help("暂时恢复所有亮度，保留当前设置")
+            }.buttonStyle(.plain).help("暂停或继续调光，不影响隐私屏")
         }
     }
     private var searchField: some View {
@@ -100,7 +126,7 @@ struct ControlPanel: View {
             if let icon = row.icon {
                 Image(nsImage: icon).resizable().frame(width: 32, height: 32).accessibilityHidden(true)
             } else { Image(systemName: "app").frame(width: 32) }
-            VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 6) {
                     Text(row.title).font(.system(size: 13, weight: .medium)).lineLimit(1).truncationMode(.middle)
                     if row.front {
@@ -110,8 +136,12 @@ struct ControlPanel: View {
                             .background(.primary.opacity(0.06), in: Capsule())
                     }
                     Spacer(minLength: 2)
+                    PrivacyEye(name: row.title, active: state.privateApps.contains(row.id),
+                               hint: "遮住" + row.title + "的所有普通窗口，仍可点击和输入") {
+                        state.togglePrivacy(for: row.id)
+                    }
                     Readout(state: state, id: row.id, name: row.title)
-                }
+                }.frame(height: 22)
                 LevelSlider(state: state, id: row.id, name: row.title)
             }
         }.frame(height: rowHeight)
@@ -120,7 +150,7 @@ struct ControlPanel: View {
         let results = rows
         return VStack(spacing: 7) {
             HStack(spacing: 6) {
-                Text("应用亮度").font(.headline)
+                Text("应用亮度与隐私").font(.headline)
                 Text("\(results.count)").font(.system(size: 12, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
                 Spacer()
                 searchField
@@ -146,14 +176,18 @@ struct ControlPanel: View {
     private var footer: some View {
         HStack(spacing: 6) {
             Button { state.reset() } label: {
-                Label("全部还原", systemImage: "arrow.counterclockwise").frame(height: 26)
+                Label("还原亮度", systemImage: "arrow.counterclockwise").frame(height: 26)
             }.buttonStyle(.plain).disabled(state.levels.isEmpty)
+                .help("还原所有亮度，不影响隐私屏")
             Spacer()
-            Text(state.paused ? "已暂停，调整即继续" : "点百分比还原单项").font(.caption).foregroundStyle(.secondary)
+            Button { state.clearPrivacy() } label: {
+                Label("解除全部遮挡", systemImage: "eye.slash").frame(height: 26)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).help("关闭所有显示器和应用的隐私屏，包括未运行的应用")
             Spacer()
             Button { NSApp.terminate(nil) } label: {
                 Image(systemName: "power").frame(width: 26, height: 26).contentShape(Rectangle())
-            }.buttonStyle(.plain).help("退出明度").accessibilityLabel("退出明度")
+            }.buttonStyle(.plain).help("退出明度，同时撤掉调光和隐私屏").accessibilityLabel("退出明度")
         }.font(.system(size: 12))
     }
     var body: some View {

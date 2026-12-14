@@ -2,6 +2,57 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
+private func checkDisplayPrivacy(_ preferences: UserDefaults) {
+    // Small offscreen frames exercise real panels without blanking the user's desktop.
+    let screens = (0...1).map { index in
+        Monitor(id: "test-display-\(index)", name: "屏幕", model: "测试",
+                frame: CGRect(x: -20000 + index * 320, y: -20000, width: 320, height: 180),
+                primary: index == 0)
+    }
+    var connected = screens
+    let state = Brightness(defaults: preferences, connected: { connected })
+    let left = screens[0].id, right = screens[1].id
+    let app = "local.example.private"
+    state.togglePrivacy(for: app)
+    state.adjust(left, 60)
+    state.toggleDisplayPrivacy(for: left)
+    state.toggleDisplayPrivacy(for: right)
+    state.adjust(left, 35)
+    precondition(state.overlayCount == 3 && state.privateDisplays == [left, right])
+    state.paused = true
+    precondition(state.overlayCount == 2 && !state.clickThrough)
+    state.reversedDisplays = true
+    let curtain = NSApp.windows.compactMap { $0 as? ShadePanel }.first {
+        $0.isVisible && $0.frame == screens[0].frame && !$0.ignoresMouseEvents
+    }!
+    precondition(curtain.isOpaque && !curtain.canBecomeKey && curtain.level.rawValue > NSWindow.Level.statusBar.rawValue)
+    for clicks in 1...2 {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = NSEvent.mouseEvent(with: type, location: CGPoint(x: 30, y: 40), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: curtain.windowNumber,
+                context: nil, eventNumber: 1, clickCount: clicks, pressure: 1)!
+            curtain.sendEvent(event)
+        }
+        precondition(state.privateDisplays.contains(left) == (clicks == 1))
+    }
+    precondition(state.privateDisplays == [right] && state.privateApps == [app] && state.paused)
+    state.paused = false
+    precondition(state.levels[left] == 35 && state.overlayCount == 2)
+    state.reset()
+    precondition(state.overlayCount == 1 && state.privateDisplays == [right])
+    connected.removeLast()
+    state.refresh()
+    precondition(state.overlayCount == 0 && state.privateDisplays == [right])
+    let restored = Brightness(defaults: preferences, connected: { screens })
+    precondition(restored.orderedMonitors.first?.id == right && restored.overlayCount == 1)
+    precondition(restored.privateDisplays == [right] && restored.privateApps == [app])
+    restored.clearPrivacy()
+    restored.reversedDisplays = false
+    precondition(!restored.hasPrivacy && restored.overlayCount == 0 && restored.clickThrough)
+    precondition(!Brightness(defaults: preferences, connected: { screens }).hasPrivacy)
+    print("PASS: independent display curtains, double-click, pause, levels, disconnect, reorder, restore and clear")
+}
+
 func checks() throws {
     let login = LoginItem()
     login.refresh()
@@ -80,13 +131,45 @@ func checks() throws {
                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     let box = CGRect(x: 0, y: 0, width: 100, height: 100)
     ShadeView.paint(bitmap, box, [
-        Patch(rect: box, opacity: 0.7, radius: 0),
-        Patch(rect: box.insetBy(dx: 10, dy: 10), opacity: 0.3, radius: 0),
-        Patch(rect: box.insetBy(dx: 25, dy: 25), opacity: 0, radius: 0)
+        Patch(rect: box, effect: .dim(opacity: 0.7), radius: 0),
+        Patch(rect: box.insetBy(dx: 10, dy: 10), effect: .dim(opacity: 0.3), radius: 0),
+        Patch(rect: box.insetBy(dx: 25, dy: 25), effect: .dim(opacity: 0), radius: 0)
     ])
     let pixels = bitmap.data!.assumingMemoryBound(to: UInt8.self)
     func alpha(_ x: Int) -> Int { Int(pixels[50 * 400 + 4 * x + 3]) }
     precondition(abs(alpha(5) - 179) <= 1 && abs(alpha(15) - 77) <= 1 && alpha(50) == 0)
+    // Front to back: two ordinary windows overlap two private windows of the same app.
+    let stack: [(pid: pid_t, rect: CGRect)] = [
+        (2, CGRect(x: 20, y: 10, width: 30, height: 80)),
+        (3, CGRect(x: 55, y: 10, width: 20, height: 80)),
+        (1, CGRect(x: 0, y: 0, width: 80, height: 100)),
+        (1, CGRect(x: 85, y: 0, width: 40, height: 100))
+    ]
+    let effects: [pid_t: WindowEffect] = [1: .privacy, 3: .dim(opacity: 0.5)]
+    let masks = Shading.patches(for: stack, targets: effects, top: 100, screen: box)
+    ShadeView.paint(bitmap, box, masks)
+    precondition(pixels[3] == 255 && alpha(5) == 255 && alpha(35) == 0)
+    precondition(abs(alpha(65) - 128) <= 1 && alpha(82) == 0 && alpha(95) == 255)
+    let adjacent = box.offsetBy(dx: 100, dy: 0)
+    let across = Shading.patches(for: stack, targets: effects, top: 100, screen: adjacent)
+    ShadeView.paint(bitmap, box, across)
+    precondition(alpha(0) == 255 && alpha(24) == 255 && alpha(25) == 0)
+    let first = "local.example.private", second = "local.example.other"
+    state.adjust(first, 40)
+    state.togglePrivacy(for: first)
+    state.togglePrivacy(for: second)
+    state.paused = true
+    precondition(state.effect(for: first) == .privacy && state.effect(for: second) == .privacy)
+    state.togglePrivacy(for: first)
+    precondition(state.paused && state.effect(for: first) == nil && state.effect(for: second) == .privacy)
+    state.paused = false
+    precondition(state.effect(for: first) == .dim(opacity: 0.6))
+    state.reset()
+    precondition(Brightness(defaults: preferences).privateApps == [second])
+    state.clearPrivacy()
+    precondition(state.effect(for: second) == nil && Brightness(defaults: preferences).privateApps.isEmpty)
+    print("PASS: opaque privacy, overlap, multiple windows, cross-display, independent pause, reset and persistence")
+    checkDisplayPrivacy(preferences)
     state.adjust(ids[0], 99)
     precondition(state.overlayCount == 1 && state.clickThrough)
     if ids.count > 1 {

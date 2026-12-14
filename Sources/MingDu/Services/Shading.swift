@@ -1,21 +1,39 @@
 import AppKit
 
+enum WindowEffect: Equatable {
+    case dim(opacity: CGFloat)
+    case privacy
+}
+
 final class Shading {
     private var displays: [String: ShadePanel] = [:]
+    private var curtains: [String: ShadePanel] = [:]
+    var revealDisplay: ((String) -> Void)?
     private var windows: [String: ShadePanel] = [:]
     private var screens: [Monitor] = []
-    private var targets: [pid_t: Int] = [:]
+    private var targets: [pid_t: WindowEffect] = [:]
+    private var trackingPrivacy = false
     private var timer: Timer?
     private let ownPID = ProcessInfo.processInfo.processIdentifier
 
-    func update(_ monitors: [Monitor], displayLevels: [String: Int], processes: [pid_t: Int]) {
+    func update(_ monitors: [Monitor], displayLevels: [String: Int], privateDisplays: Set<String>,
+                processes: [pid_t: WindowEffect]) {
         screens = monitors
         targets = processes
+        trackingPrivacy = processes.values.contains(.privacy)
         for (id, panel) in displays where !monitors.contains(where: { $0.id == id }) {
             panel.orderOut(nil)
             displays[id] = nil
         }
         for screen in screens {
+            if privateDisplays.contains(screen.id) {
+                let panel = curtains[screen.id] ?? ShadePanel.curtain(frame: screen.frame) { [weak self] in
+                    self?.revealDisplay?(screen.id)
+                }
+                if panel.frame != screen.frame { panel.setFrame(screen.frame, display: true) }
+                if !panel.isVisible { panel.orderFrontRegardless() }
+                curtains[screen.id] = panel
+            }
             let value = displayLevels[screen.id] ?? 100
             if value >= 100 {
                 displays.removeValue(forKey: screen.id)?.orderOut(nil)
@@ -23,7 +41,7 @@ final class Shading {
             }
             let panel = displays[screen.id] ?? ShadePanel(frame: screen.frame, level: NSWindow.Level.mainMenu.rawValue - 1)
             if panel.frame != screen.frame { panel.setFrame(screen.frame, display: true) }
-            panel.surface.patches = [Patch(rect: CGRect(origin: .zero, size: screen.frame.size), opacity: 1, radius: 0)]
+            panel.surface.patches = [Patch(rect: CGRect(origin: .zero, size: screen.frame.size), effect: .dim(opacity: 1), radius: 0)]
             panel.alphaValue = 1 - CGFloat(value) / 100
             if !panel.isVisible { panel.orderFrontRegardless() }
             displays[screen.id] = panel
@@ -31,17 +49,22 @@ final class Shading {
         timer?.invalidate()
         timer = nil
         refresh()
+        // Restore underlying brightness and app masks before revealing a display.
+        let covered = privateDisplays.intersection(screens.map(\.id))
+        for id in curtains.keys where !covered.contains(id) {
+            curtains.removeValue(forKey: id)?.orderOut(nil)
+        }
         if !targets.isEmpty { schedule() }
     }
 
     private func schedule() {
-        let moving = NSEvent.pressedMouseButtons & 1 != 0
-        let timer = Timer(timeInterval: moving ? 1/30.0 : 0.12, repeats: false) { [weak self] _ in
+        let fast = trackingPrivacy || NSEvent.pressedMouseButtons & 1 != 0
+        let timer = Timer(timeInterval: fast ? 1/30.0 : 0.12, repeats: false) { [weak self] _ in
             guard let self, !self.targets.isEmpty else { return }
             self.refresh()
             self.schedule()
         }
-        timer.tolerance = moving ? 0.003 : 0.02
+        timer.tolerance = fast ? 0.003 : 0.02
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
@@ -60,13 +83,32 @@ final class Shading {
         return (pid, rect)
     }
 
-    private static func visibleWindows() -> [(pid: pid_t, rect: CGRect)] {
-        let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        return info.compactMap(window)
+    private static func visibleWindows() -> [(pid: pid_t, rect: CGRect)]? {
+        let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        return info?.compactMap(window)
     }
 
     static func visibleWindowOwners() -> Set<pid_t> {
-        Set(visibleWindows().map(\.pid))
+        Set((visibleWindows() ?? []).map(\.pid))
+    }
+
+    static func patches(for info: [(pid: pid_t, rect: CGRect)], targets: [pid_t: WindowEffect],
+                        top: CGFloat, screen: CGRect) -> [Patch] {
+        var result: [Patch] = []
+        let bounds = CGRect(origin: .zero, size: screen.size)
+        var affected = CGRect.null
+        for (pid, rect) in info.reversed() {
+            let local = toLocal(rect, top: top, screen: screen)
+            guard bounds.intersects(local) else { continue }
+            let effect = targets[pid]
+            if effect != nil { affected = affected.union(local) }
+            guard affected.intersects(local) else { continue }
+            // Cover private windows to the very edge, including square corners.
+            let square = effect == .privacy || local.contains(bounds)
+            let radius: CGFloat = square ? 0 : min(12, min(rect.width, rect.height) / 2)
+            result.append(Patch(rect: local, effect: effect ?? .dim(opacity: 0), radius: radius))
+        }
+        return result
     }
 
     func refresh() {
@@ -75,22 +117,11 @@ final class Shading {
             windows.removeAll()
             return
         }
-        let info = Self.visibleWindows()
+        // Preserve the last mask if WindowServer temporarily cannot provide a list.
+        guard let info = Self.visibleWindows()?.filter({ $0.pid != ownPID }) else { return }
         var active = Set<String>()
         for screen in screens {
-            var patches: [Patch] = []
-            let bounds = CGRect(origin: .zero, size: screen.frame.size)
-            var affected = CGRect.null
-            for (pid, rect) in info.reversed() where pid != ownPID {
-                let local = Self.toLocal(rect, top: top, screen: screen.frame)
-                guard bounds.intersects(local) else { continue }
-                let opacity = 1 - CGFloat(targets[pid] ?? 100) / 100
-                if opacity > 0 { affected = affected.union(local) }
-                guard affected.intersects(local) else { continue }
-                // WindowServer exposes bounds but not another app's exact corner mask.
-                let corner: CGFloat = local.contains(bounds) ? 0 : min(12, min(rect.width, rect.height) / 2)
-                patches.append(Patch(rect: local, opacity: opacity, radius: corner))
-            }
+            let patches = Self.patches(for: info, targets: targets, top: top, screen: screen.frame)
             guard !patches.isEmpty else { continue }
             active.insert(screen.id)
             let panel = windows[screen.id] ?? ShadePanel(frame: screen.frame, level: 5)
@@ -105,6 +136,10 @@ final class Shading {
         }
     }
 
-    var panelCount: Int { displays.count + windows.count }
-    var clickThrough: Bool { (Array(displays.values) + Array(windows.values)).allSatisfy { $0.ignoresMouseEvents && !$0.canBecomeKey } }
+    var panelCount: Int { displays.count + windows.count + curtains.count }
+    var clickThrough: Bool {
+        curtains.isEmpty && (Array(displays.values) + Array(windows.values)).allSatisfy {
+            $0.ignoresMouseEvents && !$0.canBecomeKey
+        }
+    }
 }
